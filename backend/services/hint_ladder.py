@@ -1,9 +1,19 @@
 """Progressive bilingual (EN/HI) hint ladder and safe SymPy answer resolver."""
 
+import re
+
 import sympy as sp
 
 from backend.schemas.common import Language
-from backend.services.math_parser import ParsedEquation, UnsupportedMathError, parse_math_line
+from backend.services.math_parser import (
+    ParsedBranchedEquations,
+    ParsedEquation,
+    ParsedEquationSystem,
+    ParsedExpression,
+    UnsupportedMathError,
+    parse_math_line,
+)
+from backend.services.math_verifier import _solve_system_solutions
 
 HINT_LADDER_LENGTH = 3
 
@@ -61,7 +71,7 @@ _PROGRESSIVE_HINTS: dict[str, dict[Language, tuple[str, str, str]]] = {
         "en": (
             "Multiply your factors back out to see if they match the previous line.",
             "Check that the two numbers in your factors add to the middle coefficient and multiply to the constant term.",
-            "Expand (x + p)(x + q) = x^2 + (p + q)x + pq and compare each coefficient with your quadratic.",
+            "Expand (x + p)(x + q) = x^2 + (p + q)x + pq and compare each coefficient with your polynomial.",
         ),
         "hi": (
             "अपने गुणनखंडों को गुणा करके देखें कि क्या वे पिछले चरण से मेल खाते हैं।",
@@ -71,14 +81,14 @@ _PROGRESSIVE_HINTS: dict[str, dict[Language, tuple[str, str, str]]] = {
     },
     "EQUIVALENCE_ERROR": {
         "en": (
-            "Did you leave out another valid factor or root?",
-            "When a product of two factors equals zero, set each factor equal to zero separately.",
-            "Keep every branch from (factor 1)(factor 2) = 0 so no solution is lost.",
+            "Did you leave out another valid factor, branch (±), or root?",
+            "When taking a square root or factoring to zero, keep both branches (+ and -) and every factor.",
+            "Verify every transformation preserves all valid solutions (including ± and multiple variables).",
         ),
         "hi": (
-            "क्या आपने कोई अन्य मान्य गुणनखंड या मूल छोड़ दिया है?",
-            "जब दो गुणनखंडों का गुणनफल शून्य हो, तो प्रत्येक गुणनखंड को अलग-अलग शून्य के बराबर रखें।",
-            "(गुणनखंड 1)(गुणनखंड 2) = 0 की सभी शाखाएं बनाए रखें ताकि कोई हल न छूटे।",
+            "क्या आपने कोई अन्य मान्य गुणनखंड, शाखा (±), या मूल छोड़ दिया है?",
+            "वर्गमूल लेते समय या गुणनखंड करते समय दोनों चिह्न (+ और -) तथा सभी गुणनखंड बनाए रखें।",
+            "सुनिश्चित करें कि प्रत्येक रूपांतरण सभी मान्य हलों को सुरक्षित रखता है।",
         ),
     },
     "ARITHMETIC_ERROR": {
@@ -113,21 +123,87 @@ def get_progressive_hint(
     return rungs[idx]
 
 
+def _format_scalar(val: sp.Expr) -> str:
+    """Format a SymPy scalar cleanly, rendering imaginary unit as lowercase `i`."""
+    simplified = sp.simplify(val)
+    return re.sub(r"\*?\bI\b", "i", str(simplified))
+
+
+def _sort_scalar_key(val: sp.Expr) -> tuple[float, float]:
+    """Deterministic sort key for real and complex solutions."""
+    try:
+        cval = complex(sp.N(val))
+        return (cval.real, cval.imag)
+    except Exception:
+        return (0.0, 0.0)
+
+
 def solve_confirmed_final_answer(
     equations: list[str],
     lines: list[str],
 ) -> str | None:
-    """Compute final answer from confirmed equation ONLY after unlock eligibility passes."""
+    """Compute final answer from confirmed equation(s) ONLY after unlock eligibility passes."""
     candidates = list(equations) + list(lines)
+    parsed_items = []
     for raw in candidates:
         try:
-            parsed = parse_math_line(raw)
+            parsed_items.append(parse_math_line(raw))
         except UnsupportedMathError:
             continue
-        if isinstance(parsed, ParsedEquation) and len(parsed.variables) == 1:
+
+    # 1. Explicit inline system (e.g. `x + y = 5, x - y = 1`)
+    for parsed in parsed_items:
+        if isinstance(parsed, ParsedEquationSystem):
+            vars_ordered = sorted(parsed.variables, key=lambda s: s.name)
+            sols = _solve_system_solutions(parsed.equations, vars_ordered)
+            if sols:
+                if len(sols) == 1:
+                    return ", ".join(f"{v} = {_format_scalar(sols[0][v])}" for v in vars_ordered)
+                tuples = [
+                    "(" + ", ".join(_format_scalar(sol[v]) for v in vars_ordered) + ")"
+                    for sol in sols
+                ]
+                var_tuple = "(" + ", ".join(v.name for v in vars_ordered) + ")"
+                return f"{var_tuple} = {', '.join(tuples)}"
+
+    # 2. Vertical system across confirmed equations/lines
+    eq_list = [p for p in parsed_items if isinstance(p, ParsedEquation)]
+    all_eq_vars: set[sp.Symbol] = set()
+    for eq in eq_list:
+        all_eq_vars.update(eq.variables)
+    if len(all_eq_vars) >= 2 and len(eq_list) >= len(all_eq_vars):
+        vars_ordered = sorted(all_eq_vars, key=lambda s: s.name)
+        sols = _solve_system_solutions(eq_list[: len(vars_ordered)], vars_ordered)
+        if sols:
+            if len(sols) == 1:
+                return ", ".join(f"{v} = {_format_scalar(sols[0][v])}" for v in vars_ordered)
+            tuples = [
+                "(" + ", ".join(_format_scalar(sol[v]) for v in vars_ordered) + ")"
+                for sol in sols
+            ]
+            var_tuple = "(" + ", ".join(v.name for v in vars_ordered) + ")"
+            return f"{var_tuple} = {', '.join(tuples)}"
+
+    # 3. Single-variable equations (including `±` and complex roots)
+    for parsed in parsed_items:
+        if isinstance(parsed, (ParsedEquation, ParsedBranchedEquations)) and len(parsed.variables) == 1:
             var = next(iter(parsed.variables))
-            sol = sp.solveset(sp.expand(parsed.lhs - parsed.rhs), var, sp.S.Reals)
-            if isinstance(sol, sp.FiniteSet) and len(sol) > 0:
-                formatted = ", ".join(str(val) for val in sorted(sol, key=lambda s: float(s)))
+            branches = parsed.branches if isinstance(parsed, ParsedBranchedEquations) else (parsed,)
+            solutions: list[sp.Expr] = []
+            for eq in branches:
+                sol = sp.solveset(sp.expand(eq.lhs - eq.rhs), var, sp.S.Complexes)
+                if isinstance(sol, sp.FiniteSet):
+                    solutions.extend(sol)
+            if solutions:
+                unique = list(sp.FiniteSet(*solutions))
+                formatted = ", ".join(
+                    _format_scalar(val) for val in sorted(unique, key=_sort_scalar_key)
+                )
                 return f"{var} = {formatted}"
+
+    # 4. Constant arithmetic / radical / complex expression without variables
+    for parsed in parsed_items:
+        if isinstance(parsed, ParsedExpression) and not parsed.variables:
+            return _format_scalar(parsed.expr)
+
     return None

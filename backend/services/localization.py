@@ -57,8 +57,8 @@ EXPLANATION_TEMPLATES: dict[str, dict[Language, str]] = {
         "hi": "इस चरण की अंकगणितीय गणना पिछली पंक्ति से मेल नहीं खाती।",
     },
     "UNSUPPORTED_STEP": {
-        "en": "This step uses notation outside the supported Class 10 quadratic parser and cannot be verified.",
-        "hi": "यह चरण समर्थित कक्षा 10 द्विघात पार्सर के दायरे से बाहर है और सत्यापित नहीं किया जा सकता।",
+        "en": "This step uses notation outside the supported intermediate algebra parser and cannot be verified.",
+        "hi": "यह चरण समर्थित मध्यवर्ती बीजगणित पार्सर के दायरे से बाहर है और सत्यापित नहीं किया जा सकता।",
     },
     "ALGEBRAIC_TRANSFORMATION": {
         "en": "This algebraic transformation is not equivalent to the previous line.",
